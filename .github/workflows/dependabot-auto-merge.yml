@@ -19,7 +19,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RUN_ID: ${{ github.event.workflow_run.id }}
-          WORKFLOW_PATHS: '[".github/workflows/test.yml"]'
+          WORKFLOW_PATHS: '[".github/workflows/test.yml",".github/workflows/sonar.yml"]'
           REQUIRED_CHECKS: '["test (3.12)","lint","SonarCloud scan"]'
         run: |
           set -euo pipefail
