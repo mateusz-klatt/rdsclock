@@ -120,3 +120,26 @@ jobs:
             exit 0
           fi
           gh pr merge "$pr" --squash --match-head-commit "$HEAD_SHA"
+
+          # GitHub Actions merges can leave the source branch even with automatic deletion enabled.
+          merged=$(gh api "repos/$GH_REPO/pulls/$pr")
+          jq -e --arg repo "$GH_REPO" --arg branch "$HEAD_BRANCH" --arg head "$HEAD_SHA" '
+            .merged == true and .head.repo.full_name == $repo and .head.ref == $branch and .head.sha == $head
+          ' <<< "$merged" >/dev/null
+          stacked=$(gh api --paginate --method GET "repos/$GH_REPO/pulls" \
+            -f state=open -f "base=$HEAD_BRANCH" -F per_page=100 | jq -se '[.[][]] | length')
+          if (( stacked > 0 )); then
+            printf '%s\n' 'Keeping the merged branch because another pull request uses it as its base.'
+            exit 0
+          fi
+
+          source_ref="refs/heads/$HEAD_BRANCH"
+          git check-ref-format "$source_ref"
+          remote="https://github.com/$GH_REPO.git"
+          git_auth=(git -c credential.helper= -c 'credential.helper=!gh auth git-credential')
+          remaining=$("${git_auth[@]}" ls-remote --refs "$remote" "$source_ref")
+          if [[ -n "$remaining" ]]; then
+            scratch=$(mktemp -d "$RUNNER_TEMP/dependabot-refs.XXXXXXXX")
+            git init --quiet "$scratch"
+            "${git_auth[@]}" -C "$scratch" push --force-with-lease="$source_ref:$HEAD_SHA" "$remote" ":$source_ref"
+          fi
