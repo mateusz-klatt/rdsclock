@@ -42,6 +42,8 @@ from datetime import UTC, datetime, timedelta, timezone
 
 # MJD epoch: 17 November 1858, 00:00 UT.
 MJD_EPOCH = datetime(1858, 11, 17, 0, 0, 0, tzinfo=UTC)
+_MIN_CLOCK_MJD = (datetime(1900, 1, 1, tzinfo=UTC) - MJD_EPOCH).days
+_MAX_CLOCK_MJD = (datetime(2100, 12, 31, tzinfo=UTC) - MJD_EPOCH).days
 
 
 @dataclass(frozen=True)
@@ -166,8 +168,7 @@ def decode_clock_time(
 
     if not (0 <= hour < 24 and 0 <= minute < 60):
         return None
-    # Sensible MJD range: 1900-01-01 (15020) to 2100-12-31 (~88069)
-    if not 15020 <= mjd <= 88069:
+    if not _MIN_CLOCK_MJD <= mjd <= _MAX_CLOCK_MJD:
         return None
 
     try:

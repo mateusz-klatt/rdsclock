@@ -110,6 +110,13 @@ class TestEncodeDecodeClockTime:
         with pytest.raises(ValueError):
             encode_clock_time(dt, local_offset_minutes=24 * 60)  # 24h = mag 48 > 31
 
+    def test_decode_accepts_last_day_of_2100(self):
+        dt = datetime(2100, 12, 31, 23, 59, tzinfo=UTC)
+        b_extra, c, d = encode_clock_time(dt)
+        decoded = decode_clock_time(_full_block_b(b_extra), c, d)
+        assert decoded is not None
+        assert decoded.utc == dt
+
     def test_decode_mjd_out_of_range(self):
         # MJD = 100000 -> year ~2132, outside our reasonable range.
         # block_b = MJD[16:15] = 11 → 3, block_c = (MJD[14:0] << 1) | hour[4]
