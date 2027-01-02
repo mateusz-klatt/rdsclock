@@ -52,9 +52,17 @@ class TestParse:
             ("pi:zz=Europe/Warsaw", "PI must be a hex code"),
             ("pi:0x10000=Europe/Warsaw", "within 0x0000-0xFFFF"),
             ("pi:-1=Europe/Warsaw", "within 0x0000-0xFFFF"),
+            ("pi:+0x1234=Europe/Warsaw", "PI must be a hex code"),
+            ("pi:0x12_34=Europe/Warsaw", "PI must be a hex code"),
             ("freq:abc=Europe/Warsaw", "frequency must be a number"),
+            ("freq:+98.8=Europe/Warsaw", "frequency must be a number"),
+            ("freq:9_8.8=Europe/Warsaw", "frequency must be a number"),
             ("freq:-98.8=Europe/Warsaw", "positive number"),
             ("freq:nan=Europe/Warsaw", "positive number"),
+            ("freq:0.04=Europe/Warsaw", "0.1-9999.9 MHz"),
+            ("freq:0.05=UTC", "0.1-9999.9 MHz"),
+            ("freq:9999.95=UTC", "0.1-9999.9 MHz"),
+            ("freq:9999.96=Europe/Warsaw", "0.1-9999.9 MHz"),
             ("psn:RMF=Europe/Warsaw", "selector must be pi:HEX or freq:MHZ"),
             ("=Europe/Warsaw", "selector must be"),
             ("freq:98.8=Mars/Olympus", "unknown time zone"),
@@ -209,3 +217,11 @@ def test_absurd_frequencies_are_rejected_when_parsing():
     for spec in ("freq:1e308=UTC", "freq:10000=UTC"):
         with pytest.raises(ValueError, match="below 10000"):
             parse_ct_timezone(spec)
+
+
+def test_zone_names_are_canonicalized():
+    assert parse_ct_timezone("europe/warsaw").zone == WARSAW
+    assert parse_ct_timezone("etc/utc").zone == "Etc/UTC"
+    assert interpret_in_zone(_ct(2026, 7, 1, 12, 0), "utc") == CTInterpretation(
+        datetime(2026, 7, 1, 12, 0, tzinfo=UTC), "UTC", "standard"
+    )
