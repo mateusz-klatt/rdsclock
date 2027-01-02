@@ -47,9 +47,11 @@ def find_latest_baseline() -> Path | None:
 
 
 def benchmark_file(iq_path: Path, fs: int = 250_000) -> dict:
-    t0 = time.time()
+    if fs <= 0:
+        raise ValueError(f"sample rate fs must be positive, got {fs}")
+    t0 = time.monotonic()
     result = decode_file(str(iq_path), fs=fs)
-    elapsed = time.time() - t0
+    elapsed = time.monotonic() - t0
     info = result.info
     return {
         "file": iq_path.name,
@@ -153,6 +155,8 @@ def main(argv: list[str] | None = None) -> int:
         help="Compare with reference JSON within the working directory; exit 2 on regression",
     )
     args = parser.parse_args(argv)
+    if args.fs <= 0:
+        parser.error("--fs must be positive")
 
     base = Path(args.baseline_dir) if args.baseline_dir else find_latest_baseline()
     if base is None or not base.exists():

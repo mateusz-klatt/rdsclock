@@ -2,7 +2,7 @@
 """Empirically measure RTL-SDR settling time after retune.
 
 Captures a continuous IQ stream that retunes between a strong station
-and an empty channel, then plots 19 kHz pilot power per ~100 ms window.
+and an empty channel, then logs 19 kHz pilot power per ~100 ms window.
 The pilot is a deterministic FM-broadcast tone — its rise/fall after
 a retune is a direct measurement of PLL + AGC + RDS-pipeline settling.
 
@@ -16,7 +16,6 @@ Output:
     eter/settle-measure-YYYYMMDD-HHMMSS/
         capture.iq                  continuous IQ (interleaved tunes)
         pilot-power-vs-time.csv     per-window pilot power
-        settle.png                  plot if matplotlib available
 """
 
 from __future__ import annotations
@@ -24,6 +23,7 @@ from __future__ import annotations
 import argparse
 import csv
 import datetime as _dt
+import math
 import socket
 import struct
 import sys
@@ -60,19 +60,49 @@ def set_gain_mode_auto(sock: socket.socket) -> None:
     _rtl_tcp_send_cmd(sock, 0x03, 0)
 
 
-def read_iq(sock: socket.socket, n_samples: int) -> np.ndarray:
-    """Read N complex samples from rtl_tcp (u8 IQ interleaved → complex64)."""
-    n_bytes = n_samples * 2
+def _recv_bytes(sock: socket.socket, n_bytes: int) -> bytes:
+    """Read up to *n_bytes* from *sock*, stopping early only on EOF."""
     buf = bytearray()
     while len(buf) < n_bytes:
         chunk = sock.recv(min(65536, n_bytes - len(buf)))
         if not chunk:
             break
         buf.extend(chunk)
-    arr = np.frombuffer(bytes(buf), dtype=np.uint8)
+    return bytes(buf)
+
+
+def read_iq(sock: socket.socket, n_samples: int) -> np.ndarray:
+    """Read N complex samples from rtl_tcp (u8 IQ interleaved → complex64)."""
+    if n_samples <= 0:
+        return np.empty(0, dtype=np.complex64)
+    raw = _recv_bytes(sock, n_samples * 2)
+    usable = len(raw) - (len(raw) % 2)
+    if usable == 0:
+        return np.empty(0, dtype=np.complex64)
+    arr = np.frombuffer(raw[:usable], dtype=np.uint8)
     i = arr[0::2].astype(np.float32) - 127.5
     q = arr[1::2].astype(np.float32) - 127.5
     return ((i + 1j * q) / 127.5).astype(np.complex64)
+
+
+def estimate_settling_seconds(phase_powers_db: np.ndarray) -> float | None:
+    """Return seconds until pilot hits settled tail median - 3 dB, or None."""
+    if len(phase_powers_db) == 0:
+        return None
+    stable_target = float(np.median(phase_powers_db[len(phase_powers_db) // 2 :])) - 3.0
+    hits = np.flatnonzero(phase_powers_db >= stable_target)
+    if len(hits) == 0:
+        return None
+    return int(hits[0]) * WINDOW_SEC
+
+
+def _mhz_to_hz(freq_mhz: float, flag: str, parser: argparse.ArgumentParser) -> int:
+    if not math.isfinite(freq_mhz):
+        parser.error(f"{flag} must be finite")
+    freq_hz = round(freq_mhz * 1e6)
+    if not 0 < freq_hz <= 0xFFFF_FFFF:
+        parser.error(f"{flag} frequency out of 32-bit unsigned Hz range")
+    return freq_hz
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -89,47 +119,67 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = p.parse_args(argv)
 
-    ts = _dt.datetime.now(_dt.UTC).strftime("%Y%m%d-%H%M%S")
-    out_dir = ROOT / "eter" / f"settle-measure-{ts}"
-    out_dir.mkdir(parents=True, exist_ok=True)
+    if not math.isfinite(args.phase_seconds) or args.phase_seconds <= 0:
+        p.error("--phase-seconds must be a positive finite number")
+    samples_per_phase = round(args.phase_seconds * FS)
+    if samples_per_phase <= 0:
+        p.error("--phase-seconds is too small for one IQ sample")
+
+    strong_hz = _mhz_to_hz(args.strong, "--strong", p)
+    empty_hz = _mhz_to_hz(args.empty, "--empty", p)
+    phases = [
+        ("strong-1", args.strong, strong_hz),
+        ("empty", args.empty, empty_hz),
+        ("strong-2", args.strong, strong_hz),
+    ]
 
     host = "::1" if args.host == "::1" else "127.0.0.1"
-    sock = socket.create_connection((host, 1234), timeout=10.0)
-    print(f"connected to rtl_tcp {host}:1234")
-    # Skip rtl_tcp dongle-info header (12 bytes)
-    sock.recv(12)
-    set_sample_rate(sock, FS)
-    set_gain_mode_auto(sock)
-
-    phases = [
-        ("strong-1", args.strong),
-        ("empty", args.empty),
-        ("strong-2", args.strong),
-    ]
-    samples_per_phase = int(args.phase_seconds * FS)
-    all_iq = []
+    all_iq: list[np.ndarray] = []
     phase_starts: list[tuple[str, int]] = []
     offset = 0
 
-    for label, freq_mhz in phases:
-        freq_hz = int(freq_mhz * 1e6)
-        # Mark the retune moment *in the sample stream*. We record the
-        # offset where we sent the tune command — the post-retune
-        # settling window starts here.
-        phase_starts.append((label, offset))
-        print(f"phase {label}: tune to {freq_mhz:.2f} MHz @ sample {offset:,}")
-        set_frequency(sock, freq_hz)
-        iq = read_iq(sock, samples_per_phase)
-        all_iq.append(iq)
-        offset += len(iq)
+    sock = socket.create_connection((host, 1234), timeout=10.0)
+    try:
+        print(f"connected to rtl_tcp {host}:1234")
+        # Read rtl_tcp dongle-info header (12 bytes).
+        header = _recv_bytes(sock, 12)
+        if len(header) < 12:
+            raise ConnectionError(f"rtl_tcp closed after {len(header)}/12 header bytes")
+        set_sample_rate(sock, FS)
+        set_gain_mode_auto(sock)
 
-    sock.close()
-    full = np.concatenate(all_iq).astype(np.complex64)
+        for label, freq_mhz, freq_hz in phases:
+            # Mark the retune moment *in the sample stream*. We record the
+            # offset where we sent the tune command — the post-retune
+            # settling window starts here.
+            phase_starts.append((label, offset))
+            print(f"phase {label}: tune to {freq_mhz:.2f} MHz @ sample {offset:,}")
+            set_frequency(sock, freq_hz)
+            iq = read_iq(sock, samples_per_phase)
+            all_iq.append(iq)
+            offset += len(iq)
+    finally:
+        sock.close()
+
+    full = (
+        np.concatenate(all_iq).astype(np.complex64) if all_iq else np.empty(0, dtype=np.complex64)
+    )
+    n_per_window = round(WINDOW_SEC * FS)
+    if len(full) < n_per_window + 1:
+        print(
+            f"capture too short ({len(full)} samples); need at least {n_per_window + 1} samples",
+            file=sys.stderr,
+        )
+        return 2
+
+    ts = _dt.datetime.now(_dt.UTC).strftime("%Y%m%d-%H%M%S")
+    out_dir = ROOT / "eter" / f"settle-measure-{ts}"
+    out_dir.mkdir(parents=True, exist_ok=True)
     iq_path = out_dir / "capture.iq"
     full.tofile(iq_path)
     print(f"saved {len(full):,} samples → {iq_path}")
 
-    # Bandpass around 19 kHz pilot using zero-phase FIR.
+    # Bandpass around 19 kHz pilot using a 255-tap causal FIR filter (127-sample group delay).
     bpf = firwin(
         numtaps=255,
         cutoff=[PILOT_HZ - PILOT_HALF_BW_HZ, PILOT_HZ + PILOT_HALF_BW_HZ],
@@ -141,8 +191,8 @@ def main(argv: list[str] | None = None) -> int:
     pilot_only = lfilter(bpf, 1.0, fm)
 
     # Per-window RMS power, in dB relative to peak.
-    n_per_window = int(WINDOW_SEC * FS)
     n_windows = len(pilot_only) // n_per_window
+
     powers = np.empty(n_windows, dtype=np.float32)
     for i in range(n_windows):
         seg = pilot_only[i * n_per_window : (i + 1) * n_per_window]
@@ -172,21 +222,23 @@ def main(argv: list[str] | None = None) -> int:
     # whose pilot is within −3 dB of the phase's median.
     print()
     print("Empirical settling time per phase:")
-    for label, sample_idx in phase_starts:
+    for phase_idx, (label, sample_idx) in enumerate(phase_starts):
         if not label.startswith("strong"):
             continue
         win_idx = sample_idx // n_per_window
-        phase_end = win_idx + int(args.phase_seconds / WINDOW_SEC)
+        phase_end = (
+            phase_starts[phase_idx + 1][1] // n_per_window
+            if phase_idx + 1 < len(phase_starts)
+            else n_windows
+        )
         phase_powers = powers_db[win_idx:phase_end]
         if len(phase_powers) == 0:
             continue
-        # "Stable" defined as within 3 dB of the median of the last
-        # half of the phase (assumed fully settled by then).
-        stable_target = float(np.median(phase_powers[len(phase_powers) // 2 :])) - 3.0
-        # Find first sample-window at or above target.
-        idx = int(np.argmax(phase_powers >= stable_target))
-        settle_sec = idx * WINDOW_SEC
-        print(f"  {label}: pilot reaches median−3 dB at +{settle_sec:.2f} s")
+        settle_sec = estimate_settling_seconds(phase_powers)
+        if settle_sec is None:
+            print(f"  {label}: pilot never reaches median−3 dB")
+        else:
+            print(f"  {label}: pilot reaches median−3 dB at +{settle_sec:.2f} s")
 
     return 0
 

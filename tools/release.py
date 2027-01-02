@@ -185,7 +185,10 @@ def stage(repo: str, tag: str, directory: Path, expected: dict[str, str]) -> Non
     for name in sorted(set(expected) - existing):
         # Deliberately no --clobber. A conflicting asset must stop publication.
         gh("release", "upload", tag, str(directory / name), "--repo", repo)
-    verify_assets(release_info(repo, tag), expected, complete=True)
+    uploaded = await_release(repo, tag)
+    if uploaded is None:
+        raise IncompleteError("Staged release is not visible yet; rerun to verify assets.")
+    verify_assets(uploaded, expected, complete=True)
 
 
 def await_pypi(version: str, expected: dict[str, str]) -> None:

@@ -62,4 +62,4 @@ jobs:
       - name: Install locked lint dependencies
         run: uv sync --frozen --extra dev --no-install-project --no-build
       - name: ruff check
-        run: uv run --no-sync --no-build ruff check src/ tests/
+        run: uv run --no-sync --no-build ruff check src/ tests/ tools/
