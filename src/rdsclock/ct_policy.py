@@ -24,11 +24,12 @@ rule for every station.
 """
 
 import math
+import re
 from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Literal
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError, available_timezones
 
 from .rds_clock import ClockTime
 
@@ -46,14 +47,25 @@ def _channel(freq_hz: float) -> int:
     return round(freq_hz / 100_000)
 
 
+_CANONICAL_ZONES: dict[str, str] | None = None
+
+
+def _canonical_zone(zone: str) -> str:
+    global _CANONICAL_ZONES
+    if _CANONICAL_ZONES is None:
+        _CANONICAL_ZONES = {name.lower(): name for name in available_timezones()}
+    return _CANONICAL_ZONES.get(zone.lower(), zone)
+
+
 def _validate_zone(zone: str) -> str:
     if zone.upper() == STANDARD_ZONE:
         return STANDARD_ZONE
+    canonical = _canonical_zone(zone)
     try:
-        ZoneInfo(zone)
+        ZoneInfo(canonical)
     except (ZoneInfoNotFoundError, ValueError, OSError) as exc:
         raise ValueError(f"unknown time zone {zone!r} (use UTC or an IANA name)") from exc
-    return zone
+    return canonical
 
 
 @dataclass(frozen=True)
@@ -112,20 +124,22 @@ def parse_ct_timezone(spec: str) -> CTRule:
     if not zone:
         raise ValueError(f"{spec!r}: missing time zone after '='")
     if kind.lower() == "pi":
-        try:
-            # PI codes are always written in hex; accept them with or without 0x.
-            pi = int(raw, 16)
-        except ValueError as exc:
-            raise ValueError(f"{spec!r}: PI must be a hex code such as 0x3211") from exc
+        if not re.fullmatch(r"-?(?:0[xX])?[0-9a-fA-F]+", raw):
+            raise ValueError(f"{spec!r}: PI must be a hex code such as 0x3211")
+        pi = int(raw, 16)
         if not 0 <= pi <= 0xFFFF:
             raise ValueError(f"{spec!r}: PI must be within 0x0000-0xFFFF")
         return CTRule("pi", pi, _validate_zone(zone))
+    if "_" in raw or raw.startswith("+"):
+        raise ValueError(f"{spec!r}: frequency must be a number in MHz such as 98.8")
     try:
         mhz = float(raw)
     except ValueError as exc:
         raise ValueError(f"{spec!r}: frequency must be a number in MHz such as 98.8") from exc
     if not (math.isfinite(mhz) and 0 < mhz < 10_000):
         raise ValueError(f"{spec!r}: frequency must be a positive number of MHz below 10000")
+    if not 1 <= _channel(mhz * 1e6) <= 99_999:
+        raise ValueError(f"{spec!r}: frequency must round to a channel within 0.1-9999.9 MHz")
     return CTRule("freq", mhz, _validate_zone(zone))
 
 
@@ -149,8 +163,9 @@ def interpret_in_zone(ct: ClockTime, zone: str) -> CTInterpretation:
     the stations this exists for send LTO 0 next to local time, so adding
     it would change nothing at best and double-count at worst.
     """
-    if zone == STANDARD_ZONE:
+    if zone.upper() == STANDARD_ZONE:
         return CTInterpretation(ct.utc, STANDARD_ZONE, "standard")
+    zone = _canonical_zone(zone)
     tz = ZoneInfo(zone)
     wall = ct.utc.replace(tzinfo=None)
     earlier = wall.replace(tzinfo=tz, fold=0)

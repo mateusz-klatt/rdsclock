@@ -38,6 +38,7 @@ class _StationPayload:
     _ps_stable_count: int = 0
     rt_chars: list[str] = field(default_factory=lambda: [" "] * RT_LEN)
     rt_ab_flag: int | None = None
+    rt_version: int | None = None
     clock_times: list[ClockTime] = field(default_factory=list)
     group_counts: dict[str, int] = field(default_factory=dict)
 
@@ -65,6 +66,7 @@ class StationInfo:
     _ps_stable_count: int = 0
     rt_chars: list[str] = field(default_factory=lambda: [" "] * RT_LEN)
     rt_ab_flag: int | None = None
+    rt_version: int | None = None
     clock_times: list[ClockTime] = field(default_factory=list)
     group_counts: dict[str, int] = field(default_factory=dict)
     _station_payloads: dict[int, _StationPayload] = field(
@@ -166,9 +168,12 @@ def _update_ps(b: int, d: int, info: _StationPayload) -> None:
 
 def _update_rt(b: int, c: int, d: int, version: int, info: _StationPayload) -> None:
     ab_flag = (b >> 4) & 0x1
-    if info.rt_ab_flag is not None and info.rt_ab_flag != ab_flag:
+    if (info.rt_ab_flag is not None and info.rt_ab_flag != ab_flag) or (
+        info.rt_version is not None and info.rt_version != version
+    ):
         info.rt_chars = [" "] * RT_LEN
     info.rt_ab_flag = ab_flag
+    info.rt_version = version
     addr = b & 0xF
     if version == 0:
         # Group 2A: 4 RT chars in C + D
@@ -278,6 +283,7 @@ def encode_group_0a(
     ps_segment_index: int,
     ps_chars: str,
     pty: int = 0,
+    tp: bool = False,
     ta: bool = False,
     ms: bool = True,
     di_bit: int = 0,
@@ -288,17 +294,19 @@ def encode_group_0a(
 
     Args:
         ps_segment_index: 0..3
-        ps_chars: exactly two ASCII characters.
+        ps_chars: exactly two single-byte characters (0x00..0xFF).
     """
     if not 0 <= ps_segment_index < 4:
         raise ValueError("ps_segment_index must be 0..3")
     if len(ps_chars) != 2:
         raise ValueError("ps_chars must be exactly 2 characters")
+    if any(ord(ch) > 0xFF for ch in ps_chars):
+        raise ValueError("ps_chars must contain only single-byte characters (0x00-0xFF)")
 
     b = (
         (0 << 12)
         | (0 << 11)  # version A
-        | ((1 if ta else 0) << 10)
+        | ((1 if tp else 0) << 10)
         | ((pty & 0x1F) << 5)
         | ((1 if ta else 0) << 4)
         | ((1 if ms else 0) << 3)

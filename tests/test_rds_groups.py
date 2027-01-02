@@ -232,6 +232,24 @@ class TestEncoders:
             encode_group_0a(pi=0, ps_segment_index=4, ps_chars="XY")
         with pytest.raises(ValueError):
             encode_group_0a(pi=0, ps_segment_index=0, ps_chars="XYZ")
+        with pytest.raises(ValueError, match="single-byte"):
+            encode_group_0a(pi=0, ps_segment_index=0, ps_chars="Bą")
+
+    def test_encode_group_0a_keeps_tp_and_ta_independent(self):
+        ta_only = encode_group_0a(0x1234, 0, "AB", ta=True)
+        b_ta = (ta_only[2] << 8) | ta_only[3]
+        assert ((b_ta >> 10) & 1, (b_ta >> 4) & 1) == (0, 1)
+
+        tp_only = encode_group_0a(0x1234, 0, "AB", tp=True)
+        b_tp = (tp_only[2] << 8) | tp_only[3]
+        assert ((b_tp >> 10) & 1, (b_tp >> 4) & 1) == (1, 0)
+
+    def test_rt_clears_when_switching_2a_to_2b_without_ab_toggle(self):
+        g_2a = group_words_to_bytes((0x1234, 0x2008, 0x4142, 0x4344))  # addr 8 -> indices 32..35
+        g_2b = group_words_to_bytes((0x1234, 0x2800, 0x0000, 0x5859))  # addr 0 -> indices 0..1
+        info = parse_groups([g_2a, g_2b])
+        assert "".join(info.rt_chars[32:36]) == "    "
+        assert info.rt_text == "XY"
 
     def test_encode_ps_groups_length(self):
         gs = encode_ps_groups(pi=0xDEAD, ps_name="HELLO")
