@@ -97,7 +97,7 @@ class _FakeSoundDevice:
     def stop(self):
         self.stopped = True
 
-    def OutputStream(self, dtype):  # noqa: N802 - matches sounddevice API
+    def OutputStream(self, *, samplerate, channels, dtype):  # noqa: N802 - matches sounddevice API
         fake_sd = self
 
         class _Stream:
@@ -111,13 +111,16 @@ class _FakeSoundDevice:
                 fake_sd.stream_writes.append(np.asarray(audio))
 
         assert dtype == "float32"
+        assert channels == 1
+        assert samplerate > 0
+        self.stream_config = (samplerate, channels, dtype)
         return _Stream()
 
 
 class _FakeAudioClient:
     def __init__(self, *_, **__):
         self.info = SimpleNamespace(tuner_type=5, gain_count=29)
-        self.calls: list[tuple[str, int | None]] = []
+        self.calls: list[tuple[str, object]] = []
         self.read_count = 0
 
     def __enter__(self):
@@ -125,6 +128,13 @@ class _FakeAudioClient:
 
     def __exit__(self, *exc):
         return False
+
+    def configure_fm(self, sample_rate, gain_db=None, ppm=0):
+        self.set_sample_rate(sample_rate)
+        if gain_db is None:
+            self.set_gain_mode_auto()
+        else:
+            self.set_gain_mode_manual(round(gain_db * 10))
 
     def set_sample_rate(self, value):
         self.calls.append(("sample_rate", value))
@@ -137,6 +147,13 @@ class _FakeAudioClient:
 
     def set_frequency(self, value):
         self.calls.append(("frequency", value))
+
+    def capture_fresh(self, duration_s, sample_rate, settle_s=0.3):
+        self.calls.append(("capture_fresh", settle_s))
+        n_samples = max(2, round(duration_s * sample_rate))
+        n = np.arange(n_samples)
+        iq = np.exp(1j * 2 * np.pi * n / n_samples).astype(np.complex64)
+        return FreshCapture(iq, 0, 0)
 
     def read_iq(self, n_samples, settle_s=0.0):
         self.read_count += 1

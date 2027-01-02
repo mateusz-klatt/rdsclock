@@ -125,15 +125,14 @@ class TestAudioPlaybackCoverage:
         ):
             audio.play_iq_live(freq_mhz=99.9, host="127.0.0.1", port=1234, gain_db=gain_db)
 
-        assert sd_module.default.samplerate == audio.DEFAULT_AUDIO_RATE
-        assert sd_module.default.channels == 1
-        fake_client.set_sample_rate.assert_called_once_with(audio.DEFAULT_LIVE_FS)
-        fake_client.set_frequency.assert_called_once_with(int(99.9 * 1e6))
-        if gain_db is None:
-            fake_client.set_gain_mode_auto.assert_called_once()
-            fake_client.set_gain_mode_manual.assert_not_called()
-        else:
-            fake_client.set_gain_mode_manual.assert_called_once_with(int(gain_db * 10))
+        assert sd_module.default.samplerate is None
+        assert sd_module.default.channels is None
+        sd_module.OutputStream.assert_called_once_with(
+            samplerate=audio.DEFAULT_AUDIO_RATE, channels=1, dtype="float32"
+        )
+        fake_client.configure_fm.assert_called_once_with(audio.DEFAULT_LIVE_FS, gain_db=gain_db)
+        fake_client.set_frequency.assert_called_once_with(round(99.9 * 1e6))
+        fake_client.capture_fresh.assert_called_once()
         stream.write.assert_called_once()
 
     def test_play_iq_file_reports_missing_sounddevice(self):
