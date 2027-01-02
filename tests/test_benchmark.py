@@ -120,3 +120,45 @@ def test_reference_loader_validates_non_cli_callers(
 
     with pytest.raises(ValueError, match="working directory"):
         benchmark._load_reference(reference)
+
+
+@pytest.mark.parametrize("fs", [0, -1, -250_000])
+def test_benchmark_rejects_non_positive_fs(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, fs: int
+) -> None:
+    with pytest.raises(ValueError, match="positive"):
+        benchmark.benchmark_file(tmp_path / "missing.iq", fs=fs)
+
+    with pytest.raises(SystemExit) as error:
+        benchmark.main([str(tmp_path), "--fs", str(fs)])
+    assert error.value.code == 2
+
+
+def test_benchmark_file_uses_monotonic_clock(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(
+        benchmark.time, "time", lambda: (_ for _ in ()).throw(AssertionError("use monotonic"))
+    )
+    ticks = iter([100.0, 101.25])
+    monkeypatch.setattr(benchmark.time, "monotonic", lambda: next(ticks))
+    fake_result = SimpleNamespace(
+        n_groups=1,
+        n_groups_clean=1,
+        n_groups_corrected=0,
+        n_bits=104,
+        info=SimpleNamespace(
+            pi=0x1234,
+            pty=1,
+            ps_name="TEST",
+            rt_text="",
+            clock_times=[],
+            latest_clock=None,
+            group_counts={},
+        ),
+    )
+    monkeypatch.setattr(benchmark, "decode_file", lambda *a, **kw: fake_result)
+    row = benchmark.benchmark_file(tmp_path / "live-98.8MHz-1s.iq")
+    assert row["decode_seconds"] == 1.25

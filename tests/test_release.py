@@ -356,3 +356,22 @@ def test_finalization_is_serialized_across_tags():
     assert (
         "group: publish-finalize" in job and "${{" not in job.split("group:", 1)[1].split("\n")[0]
     )
+
+
+def test_stage_waits_for_uploaded_release_visibility(monkeypatch, sleeps):
+    responses = iter([_info(), None, None, _info(both=True)])
+    monkeypatch.setattr(release, "release_info", lambda *args: next(responses))
+    calls = []
+    monkeypatch.setattr(release, "gh", lambda *args: calls.append(args))
+    release.stage("owner/repo", "v2.0.0", Path("dist"), {"wheel": "a", "sdist": "b"})
+    assert calls == [("release", "upload", "v2.0.0", "dist/sdist", "--repo", "owner/repo")]
+    assert sleeps == [release.LOOKUP_DELAY] * 2
+
+
+def test_stage_raises_incomplete_if_release_disappears_after_upload(monkeypatch, sleeps):
+    responses = iter([_info()] + [None] * release.LOOKUP_ATTEMPTS)
+    monkeypatch.setattr(release, "release_info", lambda *args: next(responses))
+    monkeypatch.setattr(release, "gh", lambda *args: None)
+    with pytest.raises(release.IncompleteError, match="not visible"):
+        release.stage("owner/repo", "v2.0.0", Path("dist"), {"wheel": "a", "sdist": "b"})
+    assert len(sleeps) == release.LOOKUP_ATTEMPTS - 1
