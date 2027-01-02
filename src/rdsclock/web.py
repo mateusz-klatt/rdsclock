@@ -79,7 +79,7 @@ _WEB_LABELS = {
 
 def is_loopback(address: str) -> bool:
     """Whether ``address`` names this machine (``localhost`` or a loopback IP)."""
-    if address == "localhost":
+    if address.lower() == "localhost":
         return True
     try:
         ip = ipaddress.ip_address(address)
@@ -90,15 +90,83 @@ def is_loopback(address: str) -> bool:
     return ip.is_loopback
 
 
+def _has_control_or_space(value: str) -> bool:
+    return any(c.isspace() or ord(c) < 0x20 or ord(c) == 0x7F for c in value)
+
+
+def _split_port(host_header: str) -> str | None:
+    if host_header.startswith("["):
+        if "]" not in host_header:
+            return None
+        after_host = host_header.split("]", 1)[1]
+        if not after_host:
+            return None
+        if not after_host.startswith(":"):
+            return ""  # sentinel rejected by caller
+        return after_host[1:]
+    if "[" in host_header or "]" in host_header:
+        return ""
+    if ":" not in host_header:
+        return None
+    if host_header.count(":") > 1:
+        return ""  # unbracketed IPv6 is invalid in Host headers
+    return host_header.split(":", 1)[1]
+
+
+def _parse_authority(host_header: str | None) -> tuple[str, int | None] | None:
+    """Parse a bare ``host[:port]`` authority without userinfo, path, or query."""
+    if not host_header or _has_control_or_space(host_header):
+        return None
+    if any(c in host_header for c in "@/\\?#"):
+        return None
+    raw_port = _split_port(host_header)
+    if raw_port is not None and (
+        not raw_port.isascii() or not raw_port.isdigit() or not 1 <= int(raw_port) <= 65535
+    ):
+        return None
+    try:
+        parts = urlsplit(f"//{host_header}")
+        port = parts.port
+    except ValueError:
+        return None
+    if parts.username is not None or parts.password is not None:
+        return None
+    if parts.path or parts.query or parts.fragment or not parts.hostname:
+        return None
+    return parts.hostname.lower(), port
+
+
+def _same_origin(origin: str, host_header: str | None) -> bool:
+    """Whether ``Origin`` matches the plain-HTTP authority in ``Host``."""
+    host = _parse_authority(host_header)
+    if host is None or _has_control_or_space(origin):
+        return False
+    try:
+        parts = urlsplit(origin)
+    except ValueError:
+        return False
+    if parts.scheme.lower() != "http":
+        return False
+    if parts.username is not None or parts.password is not None:
+        return False
+    if parts.path or parts.query or parts.fragment:
+        return False
+    origin_host = _parse_authority(parts.netloc)
+    if origin_host is None:
+        return False
+    return (origin_host[0], origin_host[1] or 80) == (host[0], host[1] or 80)
+
+
 def host_allowed(host_header: str | None, server_host: str) -> bool:
     """Accept ``localhost``, IP addresses and the configured name; refuse the rest.
 
     A DNS-rebinding page reaches the server under its own domain name, which
     the browser sends in ``Host``.
     """
-    hostname = urlsplit(f"//{host_header}").hostname if host_header else None
-    if hostname is None:
+    parsed = _parse_authority(host_header)
+    if parsed is None:
         return False
+    hostname, _ = parsed
     if hostname in ("localhost", server_host.lower()):
         return True
     with contextlib.suppress(ValueError):
@@ -281,7 +349,7 @@ class _Handler(BaseHTTPRequestHandler):
         if self.headers.get("X-Requested-By") != "rdsclock":
             return "The X-Requested-By header is missing."
         origin = self.headers.get("Origin")
-        if origin is not None and urlsplit(origin).netloc != self.headers.get("Host"):
+        if origin is not None and not _same_origin(origin, self.headers.get("Host")):
             return "Requests from other origins are not accepted."
         if not is_loopback(self.client_address[0]):
             return "Rescans are accepted only from this machine."
