@@ -84,6 +84,7 @@ def running(tmp_path):
         ("::1", True),
         ("::ffff:127.0.0.1", True),
         ("localhost", True),
+        ("LOCALHOST", True),
         ("192.168.5.1", False),
         ("::", False),
         ("rdsclock.local", False),
@@ -97,11 +98,27 @@ def test_is_loopback(address, expected):
     ("host", "expected"),
     [
         ("127.0.0.1:8080", True),
+        ("127.0.0.1", True),
         ("[::1]:8080", True),
+        ("[::1]", True),
         ("LOCALHOST:8080", True),
         ("192.168.5.1:8080", True),
         ("rdsclock.local:8080", True),
         ("attacker.example", False),
+        ("[invalid", False),
+        ("[::1]extra", False),
+        ("::1", False),
+        ("attacker.example@127.0.0.1:8080", False),
+        ("127.0.0.1/evil", False),
+        ("127.0.0.1?x", False),
+        ("127.0.0.1#x", False),
+        ("127.0.0.1:", False),
+        ("127.0.0.1:0", False),
+        ("127.0.0.1:70000", False),
+        ("127.0.0.1:+80", False),
+        ("127.0.0.1:abc", False),
+        ("127.0.0.1 8080", False),
+        ("foo[127.0.0.1]", False),
         ("", False),
         (None, False),
     ],
@@ -157,6 +174,12 @@ class TestWebDashboard:
 
     def test_foreign_host_names_are_refused(self, running):
         assert running.request("GET", "/api/state", {"Host": "attacker.example:8080"})[0] == 421
+        assert running.request("GET", "/api/state", {"Host": "[invalid"})[0] == 421
+        assert (
+            running.request("GET", "/api/state", {"Host": f"attacker.example@127.0.0.1:{running.port}"})[0]
+            == 421
+        )
+        assert running.request("GET", "/api/state", {"Host": "127.0.0.1/evil"})[0] == 421
         assert (
             running.request("POST", "/api/rescan", {"Host": "attacker.example", **RESCAN})[0] == 421
         )
@@ -165,8 +188,23 @@ class TestWebDashboard:
     def test_rescan_needs_the_header_and_the_same_origin(self, running):
         running.wait_for(lambda state: state["can_rescan"])
         assert running.request("POST", "/api/rescan")[0] == 403
-        foreign = {**RESCAN, "Origin": "http://attacker.example"}
-        assert running.request("POST", "/api/rescan", foreign)[0] == 403
+        for bad_origin in (
+            "http://attacker.example",
+            "http://[invalid",
+            f"https://127.0.0.1:{running.port}",
+            f"http://127.0.0.1:{running.port}/evil",
+            f"http://127.0.0.1:{running.port}?x=1",
+            f"http://127.0.0.1:{running.port}#x",
+            f"http://user@127.0.0.1:{running.port}",
+            "null",
+        ):
+            assert running.request("POST", "/api/rescan", {**RESCAN, "Origin": bad_origin})[0] == 403
+        upper_host_origin = {
+            "Host": f"LOCALHOST:{running.port}",
+            **RESCAN,
+            "Origin": f"http://localhost:{running.port}",
+        }
+        assert running.request("POST", "/api/rescan", upper_host_origin)[0] == 202
         same = {**RESCAN, "Origin": f"http://127.0.0.1:{running.port}"}
         status, _, body = running.request("POST", "/api/rescan", same)
         assert status == 202
