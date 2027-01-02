@@ -10,6 +10,9 @@ from rdsclock.time_consensus import (
     SubSecondEstimate,
     TimeConsensus,
     TrustLevel,
+    _datetime_to_epoch_ns,
+    _epoch_ns_to_datetime,
+    _median_and_mad,
 )
 
 
@@ -440,12 +443,64 @@ class TestConsensus:
         obs = StationObservation(
             freq_hz=92e6,
             pi=0x3201,
-            ct_utc=datetime(2026, 5, 17, 12, 0, tzinfo=UTC),
+            ct_utc=datetime(2026, 5, 17, 12, 0),
             received_monotonic=1.0,
             received_wall_utc=datetime(2026, 5, 17, 12, 0),
         )
+        assert obs.ct_utc.tzinfo is UTC
         assert obs.received_wall_utc is not None
         assert obs.received_wall_utc.tzinfo is UTC
+        c = TimeConsensus()
+        c.record(obs)
+        assert c.consensus(monotonic_now=2.0).utc == datetime(2026, 5, 17, 12, 0, 1, tzinfo=UTC)
+
+    def test_sub_second_consensus_handles_minute_boundary_jitter(self):
+        base = datetime(2026, 5, 17, 12, 0, tzinfo=UTC)
+        origin_ns = 10_000_000_000
+        for jitters_ms, expected_ms in (
+            ([50, -50, 40, -40], 20.0),
+            ([-50, -40, 40], 40.0),
+        ):
+            c = TimeConsensus()
+            for minute, jitter_ms in enumerate(jitters_ms):
+                c.record(
+                    _timestamped_obs(
+                        92.0,
+                        0x3201,
+                        base + timedelta(minutes=minute),
+                        jitter_ms * 1_000_000,
+                        origin_ns,
+                        base,
+                    )
+                )
+            for minute in range(len(jitters_ms)):
+                c.record(
+                    _timestamped_obs(
+                        98.3,
+                        0x4321,
+                        base + timedelta(minutes=minute),
+                        5_000_000_000,
+                        origin_ns,
+                        base,
+                    )
+                )
+            final_minute = len(jitters_ms) - 1
+            estimate = c.sub_second_consensus(
+                monotonic_now_ns=origin_ns + (final_minute + 1) * 60_000_000_000,
+                wall_now_utc=base + timedelta(minutes=final_minute + 1),
+            )
+            assert estimate is not None
+            assert estimate.precision_ms == expected_ms
+            assert abs((estimate.utc - (base + timedelta(minutes=final_minute))).total_seconds()) < 1.0
+
+    def test_epoch_ns_round_trips_microseconds_exactly(self):
+        for us in (0, 1, 2, 6, 7, 500, 999_999):
+            dt = datetime(2026, 5, 17, 12, 0, 0, us, tzinfo=UTC)
+            assert _epoch_ns_to_datetime(_datetime_to_epoch_ns(dt)) == dt
+
+    def test_median_and_mad_even_length_is_symmetric(self):
+        assert _median_and_mad([-3600.0, 0.0, 0.0, 3600.0]) == (0.0, 1800.0)
+        assert _median_and_mad([0.0, 1.0, 2.0, 100.0]) == (1.5, 1.0)
 
 
 class TestTrackBookkeeping:
