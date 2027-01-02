@@ -90,6 +90,8 @@ class StationObservation:
     receiver: str | None = None
 
     def __post_init__(self) -> None:
+        if self.ct_utc.tzinfo is None:
+            self.ct_utc = self.ct_utc.replace(tzinfo=UTC)
         if self.clock_time is not None and self.rx_monotonic_ns is None:
             self.rx_monotonic_ns = self.clock_time.rx_monotonic_ns
         if self.received_wall_utc is not None and self.received_wall_utc.tzinfo is None:
@@ -284,17 +286,23 @@ def _distinct_source_tracks(
     return list(selected.values())
 
 
+def _median_float(values: list[float]) -> float:
+    sorted_values = sorted(values)
+    n = len(sorted_values)
+    if n == 0:
+        return 0.0
+    if n % 2 == 1:
+        return sorted_values[n // 2]
+    return (sorted_values[n // 2 - 1] + sorted_values[n // 2]) / 2
+
+
 def _median_and_mad(epochs: list[float]) -> tuple[float, float]:
     """Return (median, median-absolute-deviation) of a list of epochs in seconds."""
-    sorted_epochs = sorted(epochs)
-    n = len(sorted_epochs)
-    if n % 2 == 1:
-        median_epoch = sorted_epochs[n // 2]
-    else:
-        median_epoch = (sorted_epochs[n // 2 - 1] + sorted_epochs[n // 2]) / 2
-    deviations = sorted(abs(e - median_epoch) for e in epochs)
-    mad = deviations[n // 2] if n > 0 else 0.0
-    return median_epoch, mad
+    if not epochs:
+        return 0.0, 0.0
+    median_epoch = _median_float(epochs)
+    deviations = [abs(e - median_epoch) for e in epochs]
+    return median_epoch, _median_float(deviations)
 
 
 def _median_int(values: list[int]) -> int:
@@ -305,10 +313,34 @@ def _median_int(values: list[int]) -> int:
     return (sorted_values[n // 2 - 1] + sorted_values[n // 2]) // 2
 
 
+_HALF_MINUTE_NS = MINUTE_NS // 2
+
+
+def _wrap_signed_minute_ns(phase_ns: int) -> int:
+    """Map a modulo-minute phase into ``(-30 s, +30 s]``."""
+    wrapped = (phase_ns + _HALF_MINUTE_NS) % MINUTE_NS - _HALF_MINUTE_NS
+    return _HALF_MINUTE_NS if wrapped == -_HALF_MINUTE_NS else wrapped
+
+
+def _circular_median_minute_ns(phases: list[int]) -> int:
+    """Return the circular median of modulo-minute phases in ``[0, MINUTE_NS)``."""
+    best_ref = min(
+        phases,
+        key=lambda ref: (
+            sum(abs(_wrap_signed_minute_ns(p - ref)) for p in phases),
+            abs(_wrap_signed_minute_ns(ref)),
+            ref,
+        ),
+    )
+    unwrapped = [_wrap_signed_minute_ns(p - best_ref) for p in phases]
+    return (best_ref + _median_int(unwrapped)) % MINUTE_NS
+
+
 def _datetime_to_epoch_ns(dt: datetime) -> int:
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=UTC)
-    return int(dt.astimezone(UTC).timestamp() * 1_000_000_000)
+    delta = dt.astimezone(UTC) - _UNIX_EPOCH
+    return (delta.days * 86_400 + delta.seconds) * 1_000_000_000 + delta.microseconds * 1_000
 
 
 def _epoch_ns_to_datetime(epoch_ns: int) -> datetime:
@@ -451,7 +483,7 @@ class TimeConsensus:
                 if phase is not None:
                     phases.append(phase)
             if len(phases) >= 3:
-                _apply_tx_latency(track, _median_int(phases))
+                _apply_tx_latency(track, _circular_median_minute_ns(phases))
 
     def _sub_second_station_estimates(
         self,
@@ -482,7 +514,7 @@ class TimeConsensus:
             if not 0 <= age_s <= self.stale_age_s:
                 continue
             rx_wall_epoch_ns = wall_now_epoch_ns + (obs.rx_monotonic_ns - monotonic_now_ns)
-            station_estimates.append(rx_wall_epoch_ns - track.tx_latency_ns)
+            station_estimates.append(rx_wall_epoch_ns - _wrap_signed_minute_ns(track.tx_latency_ns))
         return station_estimates
 
     def active_tracks(self, monotonic_now: float) -> list[StationTrack]:
